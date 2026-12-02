@@ -52,6 +52,7 @@ def get_retailers(network):
 
 class MultiAgentInvManagementDiv(MultiAgentEnv):
     def __init__(self, config, **kwargs):
+        super().__init__()
 
         self.config = config.copy()
         self.bullwhip = config.get("bullwhip", False)
@@ -73,8 +74,10 @@ class MultiAgentInvManagementDiv(MultiAgentEnv):
         #determine the echelon number 
         self.echelons = {node: get_stage(node, self.network) for node in range(len(self.network))}
 
-        self.node_names = []
         self.node_names = [f"{self.echelons[node]}_{node:02d}" for node in range(len(self.network))]
+        # Current RLlib discovers agent cardinality from these two lists.
+        self.possible_agents = self.node_names.copy()
+        self.agents = self.node_names.copy()
 
         #node names is defined by [echelon number_node number_product number]. e.g. 0_00_0 [echelon 0, node 0, product 0]
 
@@ -92,7 +95,8 @@ class MultiAgentInvManagementDiv(MultiAgentEnv):
         self.a = config.get("a", -1)
         self.b = config.get("b", 1)
 
-        self.num_agents = config.get("num_agents", self.num_nodes)
+        # ``num_agents`` is a read-only property in current RLlib.
+        self.configured_num_agents = config.get("num_agents", self.num_nodes)
         self.inv_init = config.get("init_inv", np.ones(self.num_nodes)*100)
         self.inv_target = config.get("inv_target", np.ones(self.num_nodes) * 10) #0?
         self.prev_actions = config.get("prev_actions", True)
@@ -394,8 +398,6 @@ class MultiAgentInvManagementDiv(MultiAgentEnv):
             self.obs_vector[2] = self.rescale(
                 self.order_u[t, node], 0, self.order_max[node], self.a, self.b)
 
-            demand_history = self.obs_vector[3: 3+self.prev_length] 
-
                         #if share network 
                         #self.obs_vector[len(self.obs_vector) - 1] = self.rescale(i, 0, self.num_nodes, self.a, self.b)  # noqa: E501
             
@@ -407,7 +409,7 @@ class MultiAgentInvManagementDiv(MultiAgentEnv):
 
                 self.obs_vector[3+self.prev_length:3+self.prev_length*2] = order_history
 
-                self.obs_vector[3+self.prev_length*2:3+self.prev_length*2+self.max_delay] = delay_states[0]
+                self.obs_vector[3+self.prev_length*2:3+self.prev_length*2+self.max_delay] = delay_states
             self.obs[agent] = self.obs_vector
 
         self.state = self.obs.copy()
@@ -431,13 +433,13 @@ class MultiAgentInvManagementDiv(MultiAgentEnv):
             self.rescales1 = self.rev_scale(self.s_value1, 0, self.order_max[node], self.a, self.b)
             self.rescales2= self.rev_scale(self.S_value2, 0, self.order_max[node], self.a, self.b)
 
+            if self.rescales2 < self.rescales1:
+                self.rescales2 = self.rescales1
+
             if self.inv[t, node] < self.rescales1:
                 order_quant = max(0, self.rescales2 - self.inv[t, node])
             else:
                 order_quant = 0
-                    
-            if self.rescales2 < self.rescales1:
-                self.rescales2 = self.rescales1
                     
             self.order_r[t, node] = order_quant
 
@@ -621,9 +623,18 @@ class MultiAgentInvManagementDiv(MultiAgentEnv):
         total_backlog = sum(node_info['backlog'] for node_info in infos.values())
         total_inventory = sum(node_info['inventory'] for node_info in infos.values())
         
-        infos['total_backlog'] = total_backlog
-        infos['overall_profit'] = total_profit
-        infos['total_inventory'] = total_inventory
+        common_info = {
+            'total_backlog': total_backlog,
+            'overall_profit': total_profit,
+            'total_inventory': total_inventory,
+        }
+        # RLlib reserves ``__common__`` for episode-wide information.  Retain
+        # the original flat shape for standalone evaluation scripts unless a
+        # training run explicitly opts into the current RLlib convention.
+        if self.config.get('rllib_compatible_infos', False):
+            infos['__common__'] = common_info
+        else:
+            infos.update(common_info)
 
         truncated = {}
         for node_id in self.node_names:
@@ -651,13 +662,11 @@ class MultiAgentInvManagementDiv(MultiAgentEnv):
             reward_sum += reward
             profit[i] = reward
         
-            #if self.independent:
-            #    rewards[agent] = reward
-
-        #if not self.independent:
-            #for i in range(m):
-            #agent = self.node_names[i]
-            rewards[agent] = reward_sum/self.num_nodes
+        # The project optimizes a shared supply-chain objective.  RLlib needs
+        # an explicit reward entry for every active agent.
+        for i in range(m):
+            agent = self.node_names[i]
+            rewards[agent] = reward_sum / self.configured_num_agents
 
         total_profit = reward_sum
         return rewards, profit, total_profit 
@@ -770,4 +779,5 @@ def test():
         if done:
             print("done")
             break
-test()
+if __name__ == "__main__":
+    test()

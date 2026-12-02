@@ -1,4 +1,11 @@
 
+import os
+
+# Keep standalone Ray state and training outputs inside this project instead
+# of writing to protected user-profile folders.
+os.environ.setdefault("RAY_AUTH_MODE", "disabled")
+os.environ.setdefault("RAY_STORAGE", os.path.join(os.path.dirname(__file__), "ray_results"))
+
 from env3rundiv import MultiAgentInvManagementDiv
 import gymnasium as gym
 from gymnasium.spaces import Dict, Box
@@ -6,21 +13,16 @@ import numpy as np
 from ray.rllib.models import ModelCatalog
 import ray 
 from ray import tune 
-from ray import air
-from ray.rllib.algorithms.qmix import QMixConfig
-from ray.tune.logger import pretty_print
-import os 
-from ray.rllib.utils.test_utils import check_learning_achieved
-from ray.rllib.policy.policy import Policy
-import time 
-from ray.rllib.algorithms.ppo import PPOConfig
-import json 
+from ray.rllib.algorithms.ppo import PPO, PPOConfig
 from ray.rllib.policy.policy import PolicySpec #For policy mapping
+from ray.train._internal.storage import StorageContext
 from ccmodel import CentralisedCriticModel, FillInActions
+import argparse
 
 config = {"connections": {0: [1,2], 1:[3,4], 2:[4, 5], 3:[], 4:[], 5:[]}, 
           #"num_products":2, 
-          "num_nodes": 6}
+          "num_nodes": 6,
+          "rllib_compatible_infos": True}
 
 #num_agents= config["num_nodes"] * config["num_products"]
 #num_products = config["num_products"]
@@ -153,19 +155,27 @@ tune.register_env("MultiAgentInvManagementDiv", env_creator)   # noqa: E501
 
 
 
-algo_w_5_policies = (
+training_storage = StorageContext(
+    storage_path=os.path.join(os.path.dirname(__file__), "local_runs"),
+    experiment_dir_name="marl_inventory_control",
+    trial_dir_name="local_run",
+)
+
+training_config = (
     PPOConfig()
+    .api_stack(
+        enable_rl_module_and_learner=False,
+        enable_env_runner_and_connector_v2=False,
+    )
     .environment(
         env= "MultiAgentInvManagementDiv",
-        env_config={
-            "num_agents": num_agents,
-        },
+        env_config=config,
     )
-    .rollouts(
+    .env_runners(
         batch_mode="complete_episodes",
-            num_rollout_workers=0,
-            # TODO(avnishn) make a new example compatible w connectors.
-            enable_connectors=False,)
+        num_env_runners=0,
+        enable_connectors=False,
+    )
     .callbacks(FillInActions)
     .training(
         model = {"custom_model": "cc_model",
@@ -182,10 +192,13 @@ algo_w_5_policies = (
     ),
     observation_fn = central_critic_observer, 
     )
-    .build()
 )
-iterations = 60
-for i in range(iterations):
+algo_w_5_policies = PPO(config=training_config, storage=training_storage)
+parser = argparse.ArgumentParser(description="Train the six-node centralized-critic MARL example.")
+parser.add_argument("--iterations", type=int, default=60, help="Number of PPO training iterations (default: 60).")
+args = parser.parse_args()
+
+for i in range(args.iterations):
     algo_w_5_policies.train()
     path_to_checkpoint = algo_w_5_policies.save()
     print(
